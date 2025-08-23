@@ -1,32 +1,161 @@
 const TelegramBot = require('node-telegram-bot-api');
+const express = require('express');
 const cron = require('node-cron');
 const fs = require('fs');
 
-class MultiChatNotificationBot {
+class StableMultiChatNotificationBot {
     constructor(token) {
-        this.bot = new TelegramBot(token, { polling: true });
+        this.token = token;
+        this.bot = null;
         this.clients = new Map();
         this.scheduledTasks = new Map();
         this.dataFile = 'clients_data.json';
+        this.isShuttingDown = false;
         
-        this.loadClientsData();
-        this.setupCommands();
-        this.restoreScheduledTasks();
+        this.initializeBot();
+        this.setupHealthServer();
+        this.setupGracefulShutdown();
+    }
+
+    initializeBot() {
+        try {
+            // Более надёжные настройки polling
+            this.bot = new TelegramBot(this.token, {
+                polling: {
+                    interval: 1000,
+                    autoStart: false,
+                    params: {
+                        timeout: 20
+                    }
+                },
+                request: {
+                    agentOptions: {
+                        keepAlive: true,
+                        keepAliveMsecs: 30000
+                    }
+                }
+            });
+
+            this.loadClientsData();
+            this.setupCommands();
+            this.restoreScheduledTasks();
+
+            // Запускаем polling с обработкой ошибок
+            this.bot.startPolling({
+                restart: true
+            });
+
+            console.log('🌟 Бот-помощник запущен с теплотой и заботой!');
+
+        } catch (error) {
+            console.error('❌ Ошибка инициализации бота:', error);
+            setTimeout(() => this.initializeBot(), 5000); // Перезапуск через 5 секунд
+        }
+    }
+
+    setupHealthServer() {
+        const app = express();
+        const PORT = process.env.PORT || 3000;
+
+        app.get('/', (req, res) => {
+            const uptime = Math.floor(process.uptime());
+            res.json({ 
+                bot: 'Клара', 
+                status: 'running',
+                uptime: `${uptime}s`,
+                clients: this.clients.size,
+                tasks: this.scheduledTasks.size,
+                timestamp: new Date().toISOString()
+            });
+        });
+
+        app.get('/health', (req, res) => {
+            res.json({ 
+                status: 'healthy', 
+                bot_active: !!this.bot,
+                polling: this.bot ? this.bot.isPolling() : false,
+                timestamp: new Date().toISOString() 
+            });
+        });
+
+        // Keep-alive endpoint для предотвращения засыпания
+        app.get('/ping', (req, res) => {
+            res.json({ pong: true, time: Date.now() });
+        });
+
+        if (process.env.PORT) {
+            app.listen(PORT, '0.0.0.0', () => {
+                console.log(`Health server running on port ${PORT}`);
+            });
+
+            // Автоматический ping каждые 5 минут для поддержания активности
+            setInterval(async () => {
+                try {
+                    const response = await fetch(`http://localhost:${PORT}/ping`);
+                    if (response.ok) {
+                        console.log('Keep-alive ping successful');
+                    }
+                } catch (error) {
+                    console.log('Keep-alive ping failed (это нормально в облаке)');
+                }
+            }, 5 * 60 * 1000);
+        }
     }
 
     setupCommands() {
+        if (!this.bot) return;
+
+        // Обработка ошибок polling
+        this.bot.on('polling_error', (error) => {
+            console.error('❌ Polling error:', error.message);
+            if (!this.isShuttingDown) {
+                setTimeout(() => {
+                    console.log('🔄 Перезапуск бота...');
+                    this.restartBot();
+                }, 3000);
+            }
+        });
+
+        this.bot.on('error', (error) => {
+            console.error('❌ Bot error:', error.message);
+        });
+
         // Команда для настройки нового чата с клиентом
         this.bot.onText(/\/setup (.+) (\d+)/, (msg, match) => {
-            const chatId = msg.chat.id;
-            const clientName = match[1];
-            const practiceCount = parseInt(match[2]);
-            
-            if (msg.chat.type === 'private') {
-                this.bot.sendMessage(chatId, '✨ Добро пожаловать! Эта команда предназначена для групповых чатов. Пожалуйста, добавьте меня в групповой чат для работы с практиками.');
-                return;
+            try {
+                const chatId = msg.chat.id;
+                const clientName = match[1];
+                const practiceCount = parseInt(match[2]);
+                
+                if (msg.chat.type === 'private') {
+                    this.bot.sendMessage(chatId, 'Добро пожаловать! Эта команда предназначена для групповых чатов. Пожалуйста, добавьте меня в групповой чат для работы с практиками ✨');
+                    return;
+                }
+                
+                this.setupClientChat(clientName, practiceCount, chatId);
+            } catch (error) {
+                console.error('❌ Ошибка команды /setup:', error);
             }
-            
-            this.setupClientChat(clientName, practiceCount, chatId);
+        });
+
+        // Команда для проверки статуса
+        this.bot.onText(/\/status/, (msg) => {
+            try {
+                const chatId = msg.chat.id;
+                const uptime = Math.floor(process.uptime());
+                const status = `Статус бота Клары:
+                
+Время работы: ${uptime} секунд
+Активных клиентов: ${this.clients.size}
+Запланированных задач: ${this.scheduledTasks.size}
+Версия: Стабильная
+
+Бот работает нормально! ✨`;
+                
+                this.bot.sendMessage(chatId, status);
+            } catch (error) {
+                console.error('❌ Ошибка команды /status:', error);
+            }
         });
 
         // Команда для просмотра информации о текущем чате
@@ -43,11 +172,12 @@ class MultiChatNotificationBot {
 
         // Приветствие при добавлении в группу
         this.bot.on('new_chat_members', (msg) => {
-            const newMembers = msg.new_chat_members;
-            const botAdded = newMembers.some(member => member.is_bot);
-            
-            if (botAdded) {
-                const welcomeMessage = `Приветствую вас, волшебный мастер! Меня зовут Клара, я буду напоминать вам о сроках, чтобы у нас всё произошло в нужное время и в нашей с вами практике вы вышли вовремя.
+            try {
+                const newMembers = msg.new_chat_members;
+                const botAdded = newMembers.some(member => member.is_bot);
+                
+                if (botAdded) {
+                    const welcomeMessage = `Приветствую вас, волшебный мастер! Меня зовут Клара, я буду напоминать вам о сроках, чтобы у нас всё произошло в нужное время и в нашей с вами практике вы вышли вовремя.
 
 Почему это так важно? Потому что когда абонемент закончится, чат автоматически архивируется и мы идём праздновать выпускной с тем количеством практик, которые успели сделать!
 
@@ -58,15 +188,71 @@ class MultiChatNotificationBot {
 
 Дополнительные команды:
 /info - информация о текущих практиках
+/status - статус бота
 /stop - завершить напоминания
 
 Буду рада помочь в организации вашего волшебного пути 🌟`;
 
-                this.bot.sendMessage(msg.chat.id, welcomeMessage);
+                    this.bot.sendMessage(msg.chat.id, welcomeMessage);
+                }
+            } catch (error) {
+                console.error('❌ Ошибка приветствия:', error);
             }
         });
     }
 
+    restartBot() {
+        if (this.isShuttingDown) return;
+        
+        try {
+            if (this.bot) {
+                this.bot.stopPolling();
+                this.bot = null;
+            }
+            
+            setTimeout(() => {
+                this.initializeBot();
+            }, 2000);
+            
+        } catch (error) {
+            console.error('❌ Ошибка перезапуска:', error);
+            setTimeout(() => this.initializeBot(), 5000);
+        }
+    }
+
+    setupGracefulShutdown() {
+        process.on('SIGTERM', () => {
+            console.log('🛑 Получен SIGTERM, корректное завершение...');
+            this.gracefulShutdown();
+        });
+
+        process.on('SIGINT', () => {
+            console.log('🛑 Получен SIGINT, корректное завершение...');
+            this.gracefulShutdown();
+        });
+    }
+
+    gracefulShutdown() {
+        this.isShuttingDown = true;
+        
+        // Останавливаем все задачи
+        this.scheduledTasks.forEach(tasks => {
+            tasks.forEach(task => task.stop());
+        });
+        
+        // Останавливаем бота
+        if (this.bot) {
+            this.bot.stopPolling();
+        }
+        
+        // Сохраняем данные
+        this.saveClientsData();
+        
+        console.log('✅ Корректное завершение выполнено');
+        process.exit(0);
+    }
+
+    // Все остальные методы остаются такими же как в предыдущей версии
     setupClientChat(clientName, practiceCount, chatId) {
         const startDate = new Date();
         const endDate = new Date(startDate);
@@ -110,7 +296,11 @@ ${practiceCount === 1 ? 'Это единственная практика - её
 
         notifications.forEach(notification => {
             const task = cron.schedule(this.dateToCron(notification.date), () => {
-                this.bot.sendMessage(client.chatId, notification.message);
+                try {
+                    this.bot.sendMessage(client.chatId, notification.message);
+                } catch (error) {
+                    console.error('❌ Ошибка отправки уведомления:', error);
+                }
             }, {
                 scheduled: false
             });
@@ -126,7 +316,6 @@ ${practiceCount === 1 ? 'Это единственная практика - её
         const notifications = [];
         const { name, practiceCount, startDate, endDate } = client;
 
-        // Уведомления за 3 дня до каждой практики
         for (let i = 1; i <= practiceCount; i++) {
             const practiceDeadline = new Date(startDate);
             practiceDeadline.setDate(startDate.getDate() + (i * 12));
@@ -137,19 +326,15 @@ ${practiceCount === 1 ? 'Это единственная практика - её
             if (threeDaysBefore > new Date()) {
                 notifications.push({
                     date: threeDaysBefore,
-                    message: this.createThreeDayMessage(name, i, practiceDeadline, endDate)
+                    message: this.createThreeDayMessage(name, i, practiceDeadline, endDate, practiceCount)
                 });
             }
         }
-
-        // Убираем отдельное напоминание о финальном дедлайне, 
-        // так как оно теперь встроено в напоминание о последней практике
 
         return notifications;
     }
 
     createThreeDayMessage(clientName, practiceNumber, practiceDeadline, finalDeadline, practiceCount) {
-        // Если это последняя практика - это финальный важный дедлайн
         if (practiceNumber === practiceCount) {
             return `ВАЖНОЕ напоминание о финальном дедлайне разработки
 
@@ -160,9 +345,7 @@ ${clientName}, через 3 дня наступает финальный дед�
 После этой даты продление возможно только за дополнительную оплату +20% от стоимости абонемента.
 
 Команда и проводник готовы оказать максимальную поддержку на финальном этапе! 💎`;
-        } 
-        // Напоминание о выпускном через одну практику
-        else if (practiceNumber % 2 === 0 && practiceNumber < practiceCount) {
+        } else if (practiceNumber % 2 === 0 && practiceNumber < practiceCount) {
             return `Дружеское напоминание для команды и проводника
 
 ${clientName}, через 3 дня у нас приблизительный ориентир по ${practiceNumber}-й практике - ${this.formatDate(practiceDeadline)}.
@@ -172,9 +355,7 @@ ${clientName}, через 3 дня у нас приблизительный ор
 Напоминаем: выпускной и архивация чата запланированы на ${this.formatDate(finalDeadline)}. До этого дня нужно завершить все ${practiceCount} практик.
 
 Команда и проводник могут ориентироваться на этот чекпоинт для планирования 🌸`;
-        }
-        else {
-            // Промежуточные практики - мягкие ориентиры
+        } else {
             return `Дружеское напоминание для команды и проводника
 
 ${clientName}, через 3 дня у нас приблизительный ориентир по ${practiceNumber}-й практике - ${this.formatDate(practiceDeadline)}.
@@ -187,20 +368,6 @@ ${clientName}, через 3 дня у нас приблизительный ор
         }
     }
 
-    createFinalReminderMessage(clientName, finalDeadline) {
-        return `🌟 Важное напоминание о финальном сроке разработки
-
-${clientName}, через 3 дня наступает финальный срок разработки - ${this.formatDate(finalDeadline)}.
-
-💎 Это ключевая дата завершения всего пути. В отличие от промежуточных ориентиров, этот срок является важным рубежом.
-
-🤗 Понимаем, что каждый работает в своём ритме. Команда и проводник всегда готовы поддержать на финальном этапе.
-
-💫 Если нужна помощь или есть вопросы - обращайтесь. Мы верим в успешное завершение!
-
-С теплотой и поддержкой всей команды 🌸`;
-    }
-
     stopChatNotifications(chatId) {
         this.stopChatTasks(chatId);
         const client = this.clients.get(chatId);
@@ -210,7 +377,7 @@ ${clientName}, через 3 дня наступает финальный сро�
             this.saveClientsData();
             this.bot.sendMessage(chatId, `Напоминания для ${client.name} завершены. Благодарим за совместный путь 💫`);
         } else {
-            this.bot.sendMessage(chatId, '✨ В данном чате напоминания не активированы.');
+            this.bot.sendMessage(chatId, 'В данном чате напоминания не активированы ✨');
         }
     }
 
@@ -226,7 +393,7 @@ ${clientName}, через 3 дня наступает финальный сро�
         const client = this.clients.get(chatId);
         
         if (!client) {
-            this.bot.sendMessage(chatId, '✨ Чат пока не настроен. Используйте /setup Имя Количество для начала пути.');
+            this.bot.sendMessage(chatId, 'Чат пока не настроен. Используйте /setup Имя Количество для начала пути ✨');
             return;
         }
 
@@ -308,15 +475,14 @@ ${clientName}, через 3 дня наступает финальный сро�
     }
 }
 
-// ЗАМЕНИТЕ НА ВАШ ТОКЕН!
+// ВАЖНО: Для облака используем переменную окружения
 const BOT_TOKEN = process.env.BOT_TOKEN || '8024864374:AAFMYhdKrfulQCAO6ZvEoRf8peU2CgifPwc';
 
 try {
-    const notificationBot = new MultiChatNotificationBot(BOT_TOKEN);
-    console.log('🌟 Бот-помощник запущен с теплотой и заботой!');
+    const notificationBot = new StableMultiChatNotificationBot(BOT_TOKEN);
 } catch (error) {
-    console.error('❌ Ошибка запуска бота:', error.message);
-    console.log('Пожалуйста, проверьте токен бота');
+    console.error('❌ Критическая ошибка запуска:', error.message);
+    process.exit(1);
 }
 
-module.exports = MultiChatNotificationBot;
+module.exports = StableMultiChatNotificationBot;
